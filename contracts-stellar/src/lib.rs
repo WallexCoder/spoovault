@@ -1,6 +1,6 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, Address, Env, String, Vec,
+    contract, contractimpl, contracttype, Address, Env, IntoVal, String, Vec,
 };
 
 /// Ledger constants for TTL extension thresholds and bump amounts (~5s per ledger)
@@ -523,14 +523,26 @@ impl SpooVaultStellar {
         next_req_id
     }
 
-    /// Approve document access request by a guardian
+    /// Approve document access request by a guardian.
+    ///
+    /// Supports both regular Stellar keypair accounts and smart-contract accounts
+    /// (custom multisigs, DAO governors, etc.) as guardians.  Contract-address
+    /// guardians must call `authorize_as_current_contract` in the same transaction
+    /// before invoking this function so that the scoped `require_auth_for_args`
+    /// check below succeeds.  Keypair accounts are unaffected.
     pub fn approve_access(
         env: Env,
         approver: Address,
         request_id: u64,
         beneficiary_share: Option<String>,
     ) {
-        approver.require_auth();
+        // Use require_auth_for_args so that contract-address guardians can provide
+        // a narrowly-scoped authorization covering only (request_id, beneficiary_share)
+        // rather than a blanket approval.  Keypair accounts satisfy this the same
+        // way they satisfy require_auth().
+        approver.require_auth_for_args(
+            (request_id, beneficiary_share.clone()).into_val(&env),
+        );
         Self::bump_instance(&env);
 
         let req_key = DataKey::Request(request_id);
@@ -789,4 +801,5 @@ impl SpooVaultStellar {
     }
 }
 
+#[cfg(test)]
 mod test;

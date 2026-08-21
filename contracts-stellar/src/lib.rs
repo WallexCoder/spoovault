@@ -1,6 +1,6 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, Address, Env, String, Vec,
+    contract, contractimpl, contracttype, symbol_short, Address, Env, String, Vec,
 };
 
 /// Ledger constants for TTL extension thresholds and bump amounts (~5s per ledger)
@@ -93,6 +93,19 @@ pub struct VaultReleaseState {
     pub last_proof_of_life: u64,
 }
 
+// ---------------------------------------------------------------------------
+// SEP-41 / CAP-46 Token Data Structures
+// ---------------------------------------------------------------------------
+
+/// Allowance data: how much `spender` is allowed to draw from `from`, and
+/// until which ledger the allowance is live.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct AllowanceValue {
+    pub amount: i128,
+    pub live_until_ledger: u32,
+}
+
 #[contracttype]
 pub enum DataKey {
     VaultCount,
@@ -116,6 +129,21 @@ pub enum DataKey {
     EvmToStellar(String),
     StellarToEvm(Address),
     EvmToPubKey(String),
+    // SEP-41 Token keys
+    /// Token admin address
+    TokenAdmin,
+    /// Token name
+    TokenName,
+    /// Token symbol
+    TokenSymbol,
+    /// Token decimals
+    TokenDecimals,
+    /// Token total supply
+    TokenTotalSupply,
+    /// Per-address token balance
+    TokenBalance(Address),
+    /// Allowance: (owner, spender) -> AllowanceValue
+    TokenAllowance(Address, Address),
 }
 
 #[contract]
@@ -775,6 +803,403 @@ impl SpooVaultStellar {
         state
     }
 
+    // -----------------------------------------------------------------------
+    // SEP-41 / CAP-46 Token Interface
+    // -----------------------------------------------------------------------
+
+    /// Initialize token metadata and designate an admin.
+    ///
+    /// Must be called once before any other token functions. Calling again
+    /// will panic (idempotency guard on TokenAdmin).
+    pub fn token_initialize(
+        env: Env,
+        admin: Address,
+        decimals: u32,
+        name: String,
+        symbol: String,
+    ) {
+        admin.require_auth();
+        Self::bump_instance(&env);
+
+        // Guard: cannot reinitialise
+        assert!(
+            !env.storage().instance().has(&DataKey::TokenAdmin),
+            "Token already initialized"
+        );
+
+        env.storage().instance().set(&DataKey::TokenAdmin, &admin);
+        env.storage().instance().set(&DataKey::TokenDecimals, &decimals);
+        env.storage().instance().set(&DataKey::TokenName, &name);
+        env.storage().instance().set(&DataKey::TokenSymbol, &symbol);
+        env.storage().instance().set(&DataKey::TokenTotalSupply, &0_i128);
+    }
+
+    /// Return the address currently designated as token admin.
+    pub fn token_admin(env: Env) -> Address {
+        Self::bump_instance(&env);
+        env.storage()
+            .instance()
+            .get(&DataKey::TokenAdmin)
+            .expect("Token not initialized")
+    }
+
+    /// Transfer the token admin role to a new address.
+    ///
+    /// Only the current admin may call this.
+    pub fn set_token_admin(env: Env, new_admin: Address) {
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::TokenAdmin)
+            .expect("Token not initialized");
+        current_admin.require_auth();
+        Self::bump_instance(&env);
+        env.storage().instance().set(&DataKey::TokenAdmin, &new_admin);
+    }
+
+    // ---- SEP-41 descriptive interface ----
+
+    /// Returns the number of decimals used to represent amounts of this token.
+    pub fn decimals(env: Env) -> u32 {
+        Self::bump_instance(&env);
+        env.storage()
+            .instance()
+            .get(&DataKey::TokenDecimals)
+            .expect("Token not initialized")
+    }
+
+    /// Returns the name for this token.
+    pub fn name(env: Env) -> String {
+        Self::bump_instance(&env);
+        env.storage()
+            .instance()
+            .get(&DataKey::TokenName)
+            .expect("Token not initialized")
+    }
+
+    /// Returns the symbol for this token.
+    pub fn symbol(env: Env) -> String {
+        Self::bump_instance(&env);
+        env.storage()
+            .instance()
+            .get(&DataKey::TokenSymbol)
+            .expect("Token not initialized")
+    }
+
+    /// Returns the total supply of this token.
+    pub fn total_supply(env: Env) -> i128 {
+        Self::bump_instance(&env);
+        env.storage()
+            .instance()
+            .get(&DataKey::TokenTotalSupply)
+            .unwrap_or(0)
+    }
+
+    // ---- SEP-41 balance / allowance ----
+
+    /// Returns the balance of `id`.
+    pub fn balance(env: Env, id: Address) -> i128 {
+        Self::bump_instance(&env);
+        let key = DataKey::TokenBalance(id);
+        let bal: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if bal != 0 {
+            Self::bump_persistent(&env, &key);
+        }
+        bal
+    }
+
+    /// Returns the amount that `spender` is still allowed to transfer from `from`.
+    pub fn allowance(env: Env, from: Address, spender: Address) -> i128 {
+        Self::bump_instance(&env);
+        let key = DataKey::TokenAllowance(from, spender);
+        let allow: Option<AllowanceValue> = env.storage().temporary().get(&key);
+        match allow {
+            None => 0,
+            Some(a) => {
+                if env.ledger().sequence() > a.live_until_ledger {
+                    0
+                } else {
+                    a.amount
+                }
+            }
+        }
+    }
+
+    /// Set the allowance of `spender` to `amount`, expiring at `live_until_ledger`.
+    ///
+    /// Emits an `approve` event:
+    ///   topics: `["approve", from, spender]`
+    ///   data:   `[amount, live_until_ledger]`
+    pub fn approve(
+        env: Env,
+        from: Address,
+        spender: Address,
+        amount: i128,
+        live_until_ledger: u32,
+    ) {
+        from.require_auth();
+        Self::bump_instance(&env);
+
+        assert!(amount >= 0, "Allowance amount cannot be negative");
+        // live_until_ledger may be < current only when setting to 0
+        if amount > 0 {
+            assert!(
+                live_until_ledger >= env.ledger().sequence(),
+                "live_until_ledger must be >= current ledger"
+            );
+        }
+
+        let key = DataKey::TokenAllowance(from.clone(), spender.clone());
+        if amount == 0 {
+            env.storage().temporary().remove(&key);
+        } else {
+            env.storage()
+                .temporary()
+                .set(&key, &AllowanceValue { amount, live_until_ledger });
+            // Extend TTL of the allowance entry to its live_until_ledger
+            let ttl_ledgers = live_until_ledger.saturating_sub(env.ledger().sequence());
+            if ttl_ledgers > 0 {
+                env.storage()
+                    .temporary()
+                    .extend_ttl(&key, ttl_ledgers, ttl_ledgers);
+            }
+        }
+
+        // Emit approve event
+        env.events().publish(
+            (symbol_short!("approve"), from, spender),
+            (amount, live_until_ledger),
+        );
+    }
+
+    /// Transfer `amount` from `from` to `to`.
+    ///
+    /// Emits a `transfer` event:
+    ///   topics: `["transfer", from, to]`
+    ///   data:   `amount`
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        Self::bump_instance(&env);
+
+        assert!(amount > 0, "Transfer amount must be positive");
+
+        Self::do_transfer(&env, &from, &to, amount);
+
+        // Emit transfer event
+        env.events().publish(
+            (symbol_short!("transfer"), from, to),
+            amount,
+        );
+    }
+
+    /// Transfer `amount` from `from` to `to`, consuming the allowance of `spender`.
+    ///
+    /// Emits a `transfer` event:
+    ///   topics: `["transfer", from, to]`
+    ///   data:   `amount`
+    pub fn transfer_from(
+        env: Env,
+        spender: Address,
+        from: Address,
+        to: Address,
+        amount: i128,
+    ) {
+        spender.require_auth();
+        Self::bump_instance(&env);
+
+        assert!(amount > 0, "Transfer amount must be positive");
+
+        // Consume allowance
+        let allow_key = DataKey::TokenAllowance(from.clone(), spender.clone());
+        let allow: AllowanceValue = env
+            .storage()
+            .temporary()
+            .get(&allow_key)
+            .expect("No allowance set");
+        assert!(
+            env.ledger().sequence() <= allow.live_until_ledger,
+            "Allowance expired"
+        );
+        assert!(allow.amount >= amount, "Insufficient allowance");
+
+        let new_amount = allow.amount - amount;
+        if new_amount == 0 {
+            env.storage().temporary().remove(&allow_key);
+        } else {
+            env.storage().temporary().set(
+                &allow_key,
+                &AllowanceValue {
+                    amount: new_amount,
+                    live_until_ledger: allow.live_until_ledger,
+                },
+            );
+        }
+
+        Self::do_transfer(&env, &from, &to, amount);
+
+        // Emit transfer event
+        env.events().publish(
+            (symbol_short!("transfer"), from, to),
+            amount,
+        );
+    }
+
+    /// Burn `amount` from `from`.
+    ///
+    /// Emits a `burn` event:
+    ///   topics: `["burn", from]`
+    ///   data:   `amount`
+    pub fn burn(env: Env, from: Address, amount: i128) {
+        from.require_auth();
+        Self::bump_instance(&env);
+
+        assert!(amount > 0, "Burn amount must be positive");
+        Self::do_burn(&env, &from, amount);
+
+        // Emit burn event
+        env.events().publish(
+            (symbol_short!("burn"), from),
+            amount,
+        );
+    }
+
+    /// Burn `amount` from `from`, consuming the allowance of `spender`.
+    ///
+    /// Emits a `burn` event:
+    ///   topics: `["burn", from]`
+    ///   data:   `amount`
+    pub fn burn_from(env: Env, spender: Address, from: Address, amount: i128) {
+        spender.require_auth();
+        Self::bump_instance(&env);
+
+        assert!(amount > 0, "Burn amount must be positive");
+
+        // Consume allowance
+        let allow_key = DataKey::TokenAllowance(from.clone(), spender.clone());
+        let allow: AllowanceValue = env
+            .storage()
+            .temporary()
+            .get(&allow_key)
+            .expect("No allowance set");
+        assert!(
+            env.ledger().sequence() <= allow.live_until_ledger,
+            "Allowance expired"
+        );
+        assert!(allow.amount >= amount, "Insufficient allowance");
+
+        let new_amount = allow.amount - amount;
+        if new_amount == 0 {
+            env.storage().temporary().remove(&allow_key);
+        } else {
+            env.storage().temporary().set(
+                &allow_key,
+                &AllowanceValue {
+                    amount: new_amount,
+                    live_until_ledger: allow.live_until_ledger,
+                },
+            );
+        }
+
+        Self::do_burn(&env, &from, amount);
+
+        // Emit burn event
+        env.events().publish(
+            (symbol_short!("burn"), from),
+            amount,
+        );
+    }
+
+    /// Mint `amount` tokens to `to`. Only the token admin may call this.
+    ///
+    /// Emits a `mint` event (SEP-41 extension):
+    ///   topics: `["mint", to]`
+    ///   data:   `amount`
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::TokenAdmin)
+            .expect("Token not initialized");
+        admin.require_auth();
+        Self::bump_instance(&env);
+
+        assert!(amount > 0, "Mint amount must be positive");
+
+        // Update balance
+        let bal_key = DataKey::TokenBalance(to.clone());
+        let current: i128 = env.storage().persistent().get(&bal_key).unwrap_or(0);
+        let new_bal = current + amount;
+        env.storage().persistent().set(&bal_key, &new_bal);
+        Self::bump_persistent(&env, &bal_key);
+
+        // Update total supply
+        let supply: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TokenTotalSupply)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::TokenTotalSupply, &(supply + amount));
+
+        // Emit mint event
+        env.events().publish(
+            (symbol_short!("mint"), to),
+            amount,
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Private helpers
+    // -----------------------------------------------------------------------
+
+    /// Debit `from` and credit `to` with `amount`.
+    fn do_transfer(env: &Env, from: &Address, to: &Address, amount: i128) {
+        let from_key = DataKey::TokenBalance(from.clone());
+        let from_bal: i128 = env.storage().persistent().get(&from_key).unwrap_or(0);
+        assert!(from_bal >= amount, "Insufficient balance");
+
+        let to_key = DataKey::TokenBalance(to.clone());
+        let to_bal: i128 = env.storage().persistent().get(&to_key).unwrap_or(0);
+
+        let new_from = from_bal - amount;
+        let new_to = to_bal + amount;
+
+        if new_from == 0 {
+            env.storage().persistent().remove(&from_key);
+        } else {
+            env.storage().persistent().set(&from_key, &new_from);
+            Self::bump_persistent(env, &from_key);
+        }
+
+        env.storage().persistent().set(&to_key, &new_to);
+        Self::bump_persistent(env, &to_key);
+    }
+
+    /// Debit `from` with `amount` and reduce total supply.
+    fn do_burn(env: &Env, from: &Address, amount: i128) {
+        let from_key = DataKey::TokenBalance(from.clone());
+        let from_bal: i128 = env.storage().persistent().get(&from_key).unwrap_or(0);
+        assert!(from_bal >= amount, "Insufficient balance");
+
+        let new_bal = from_bal - amount;
+        if new_bal == 0 {
+            env.storage().persistent().remove(&from_key);
+        } else {
+            env.storage().persistent().set(&from_key, &new_bal);
+            Self::bump_persistent(env, &from_key);
+        }
+
+        let supply: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TokenTotalSupply)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::TokenTotalSupply, &(supply - amount));
+    }
+
     // Helper functions for TTL management
     fn bump_instance(env: &Env) {
         env.storage()
@@ -789,4 +1214,5 @@ impl SpooVaultStellar {
     }
 }
 
+#[cfg(test)]
 mod test;

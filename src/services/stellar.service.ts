@@ -218,6 +218,30 @@ const connectWallet = async (): Promise<string> => {
 // Fallback Mock Storage for local development and test environments when Freighter/Soroban is not deployed
 const inMemoryMockStorage: Record<string, string> = {};
 
+/**
+ * Wipes all in-memory and localStorage mock state. Useful in tests to ensure
+ * a clean slate between test cases.
+ */
+export const clearAllMockStorage = (): void => {
+  // Clear in-memory fallback store
+  for (const key of Object.keys(inMemoryMockStorage)) {
+    delete inMemoryMockStorage[key];
+  }
+  // Clear localStorage if available
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage !== null) {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('spoovault-stellar-mock-')) keysToRemove.push(k);
+      }
+      keysToRemove.forEach((k) => localStorage.removeItem(k));
+    }
+  } catch {
+    // ignore – localStorage may not be available in all environments
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Freighter wallet-change subscriptions
 //
@@ -1088,6 +1112,394 @@ const resolveEvmToPublicKey = async (evmAddress: string): Promise<string | null>
 };
 
 
+// ---------------------------------------------------------------------------
+// SEP-41 / CAP-46 Fungible Token Interface
+//
+// These functions map to the Soroban contract's SEP-41 token interface.
+// When the contract is deployed (isConfigured()), they dispatch real
+// on-chain calls. Otherwise they operate on an in-memory mock store that
+// mirrors the same accounting rules, enabling full frontend development
+// without a live Soroban deployment.
+// ---------------------------------------------------------------------------
+
+/** SEP-41 token metadata stored in mock mode */
+interface MockTokenMetadata {
+  admin: string;
+  decimals: number;
+  name: string;
+  symbol: string;
+  totalSupply: number;
+}
+
+/** SEP-41 allowance entry stored in mock mode */
+interface MockAllowance {
+  amount: number;
+  liveUntilLedger: number;
+}
+
+/**
+ * Initialize the SEP-41 token. Must be called once before any other token
+ * operations. Only the designated admin address may call this.
+ */
+const tokenInitialize = async (
+  adminAddress: string,
+  decimals: number,
+  name: string,
+  symbol: string
+): Promise<void> => {
+  if (isConfigured()) {
+    try {
+      await executeSorobanCall("token_initialize", [adminAddress, decimals, name, symbol]);
+      return;
+    } catch (err) {
+      console.error("Soroban token_initialize failed:", err);
+      throw err;
+    }
+  }
+
+  const meta = getMockStorage<MockTokenMetadata | null>("sep41_meta", null);
+  if (meta !== null) {
+    throw new Error("Token already initialized");
+  }
+  saveMockStorage("sep41_meta", { admin: adminAddress, decimals, name, symbol, totalSupply: 0 });
+};
+
+/** Returns the address currently designated as token admin. */
+const tokenAdmin = async (): Promise<string> => {
+  if (isConfigured()) {
+    try {
+      return (await executeSorobanQuery("token_admin", [])) as string;
+    } catch (err) {
+      console.error("Soroban token_admin failed:", err);
+      throw err;
+    }
+  }
+
+  const meta = getMockStorage<MockTokenMetadata | null>("sep41_meta", null);
+  if (!meta) throw new Error("Token not initialized");
+  return meta.admin;
+};
+
+/** Transfer the token admin role to a new address. Requires current admin auth. */
+const setTokenAdmin = async (newAdmin: string): Promise<void> => {
+  if (isConfigured()) {
+    try {
+      await executeSorobanCall("set_token_admin", [newAdmin]);
+      return;
+    } catch (err) {
+      console.error("Soroban set_token_admin failed:", err);
+      throw err;
+    }
+  }
+
+  const meta = getMockStorage<MockTokenMetadata | null>("sep41_meta", null);
+  if (!meta) throw new Error("Token not initialized");
+  meta.admin = newAdmin;
+  saveMockStorage("sep41_meta", meta);
+};
+
+/** SEP-41: Returns the number of decimals used for token amounts. */
+const tokenDecimals = async (): Promise<number> => {
+  if (isConfigured()) {
+    try {
+      return (await executeSorobanQuery("decimals", [])) as number;
+    } catch (err) {
+      console.error("Soroban decimals failed:", err);
+      throw err;
+    }
+  }
+
+  const meta = getMockStorage<MockTokenMetadata | null>("sep41_meta", null);
+  if (!meta) throw new Error("Token not initialized");
+  return meta.decimals;
+};
+
+/** SEP-41: Returns the name of the token. */
+const tokenName = async (): Promise<string> => {
+  if (isConfigured()) {
+    try {
+      return (await executeSorobanQuery("name", [])) as string;
+    } catch (err) {
+      console.error("Soroban name failed:", err);
+      throw err;
+    }
+  }
+
+  const meta = getMockStorage<MockTokenMetadata | null>("sep41_meta", null);
+  if (!meta) throw new Error("Token not initialized");
+  return meta.name;
+};
+
+/** SEP-41: Returns the symbol of the token. */
+const tokenSymbol = async (): Promise<string> => {
+  if (isConfigured()) {
+    try {
+      return (await executeSorobanQuery("symbol", [])) as string;
+    } catch (err) {
+      console.error("Soroban symbol failed:", err);
+      throw err;
+    }
+  }
+
+  const meta = getMockStorage<MockTokenMetadata | null>("sep41_meta", null);
+  if (!meta) throw new Error("Token not initialized");
+  return meta.symbol;
+};
+
+/** Returns the total supply of the token. */
+const tokenTotalSupply = async (): Promise<number> => {
+  if (isConfigured()) {
+    try {
+      return Number(await executeSorobanQuery("total_supply", []));
+    } catch (err) {
+      console.error("Soroban total_supply failed:", err);
+      throw err;
+    }
+  }
+
+  const meta = getMockStorage<MockTokenMetadata | null>("sep41_meta", null);
+  if (!meta) return 0;
+  return meta.totalSupply;
+};
+
+/** SEP-41: Returns the token balance of `address`. Returns 0 if no balance. */
+const tokenBalance = async (address: string): Promise<number> => {
+  if (isConfigured()) {
+    try {
+      return Number(await executeSorobanQuery("balance", [address]));
+    } catch (err) {
+      console.error("Soroban balance failed:", err);
+      throw err;
+    }
+  }
+
+  const balances = getMockStorage<Record<string, number>>("sep41_balances", {});
+  return balances[address.trim()] ?? 0;
+};
+
+/**
+ * SEP-41: Returns the amount `spender` is still allowed to transfer/burn
+ * from `owner`. Returns 0 if no allowance is set.
+ */
+const tokenAllowance = async (owner: string, spender: string): Promise<number> => {
+  if (isConfigured()) {
+    try {
+      return Number(await executeSorobanQuery("allowance", [owner, spender]));
+    } catch (err) {
+      console.error("Soroban allowance failed:", err);
+      throw err;
+    }
+  }
+
+  const key = `${owner.trim()}__${spender.trim()}`;
+  const allowances = getMockStorage<Record<string, MockAllowance>>("sep41_allowances", {});
+  const entry = allowances[key];
+  if (!entry) return 0;
+  return entry.amount;
+};
+
+/**
+ * SEP-41: Set the allowance of `spender` to `amount`, expiring at
+ * `liveUntilLedger`. Setting amount to 0 revokes the allowance.
+ * Emits an `approve` event on-chain.
+ */
+const tokenApprove = async (
+  spender: string,
+  amount: number,
+  liveUntilLedger: number
+): Promise<void> => {
+  if (!activeAccount) throw new Error("Wallet not connected");
+
+  if (isConfigured()) {
+    try {
+      await executeSorobanCall("approve", [activeAccount, spender, amount, liveUntilLedger]);
+      return;
+    } catch (err) {
+      console.error("Soroban approve failed:", err);
+      throw err;
+    }
+  }
+
+  const key = `${activeAccount.trim()}__${spender.trim()}`;
+  const allowances = getMockStorage<Record<string, MockAllowance>>("sep41_allowances", {});
+  if (amount === 0) {
+    delete allowances[key];
+  } else {
+    allowances[key] = { amount, liveUntilLedger };
+  }
+  saveMockStorage("sep41_allowances", allowances);
+};
+
+/**
+ * SEP-41: Transfer `amount` tokens from the connected account to `to`.
+ * Emits a `transfer` event on-chain.
+ */
+const tokenTransfer = async (to: string, amount: number): Promise<void> => {
+  if (!activeAccount) throw new Error("Wallet not connected");
+  if (amount <= 0) throw new Error("Transfer amount must be positive");
+
+  if (isConfigured()) {
+    try {
+      await executeSorobanCall("transfer", [activeAccount, to, amount]);
+      return;
+    } catch (err) {
+      console.error("Soroban transfer failed:", err);
+      throw err;
+    }
+  }
+
+  const balances = getMockStorage<Record<string, number>>("sep41_balances", {});
+  const fromBal = balances[activeAccount] ?? 0;
+  if (fromBal < amount) throw new Error("Insufficient balance");
+
+  balances[activeAccount] = fromBal - amount;
+  balances[to.trim()] = (balances[to.trim()] ?? 0) + amount;
+  saveMockStorage("sep41_balances", balances);
+};
+
+/**
+ * SEP-41: Transfer `amount` tokens from `from` to `to`, consuming the
+ * allowance of the connected account (the spender).
+ * Emits a `transfer` event on-chain.
+ */
+const tokenTransferFrom = async (from: string, to: string, amount: number): Promise<void> => {
+  if (!activeAccount) throw new Error("Wallet not connected");
+  if (amount <= 0) throw new Error("Transfer amount must be positive");
+
+  if (isConfigured()) {
+    try {
+      await executeSorobanCall("transfer_from", [activeAccount, from, to, amount]);
+      return;
+    } catch (err) {
+      console.error("Soroban transfer_from failed:", err);
+      throw err;
+    }
+  }
+
+  const key = `${from.trim()}__${activeAccount.trim()}`;
+  const allowances = getMockStorage<Record<string, MockAllowance>>("sep41_allowances", {});
+  const entry = allowances[key];
+  if (!entry || entry.amount < amount) throw new Error("Insufficient allowance");
+
+  const balances = getMockStorage<Record<string, number>>("sep41_balances", {});
+  const fromBal = balances[from.trim()] ?? 0;
+  if (fromBal < amount) throw new Error("Insufficient balance");
+
+  entry.amount -= amount;
+  if (entry.amount === 0) {
+    delete allowances[key];
+  }
+  saveMockStorage("sep41_allowances", allowances);
+
+  balances[from.trim()] = fromBal - amount;
+  balances[to.trim()] = (balances[to.trim()] ?? 0) + amount;
+  saveMockStorage("sep41_balances", balances);
+};
+
+/**
+ * SEP-41: Burn `amount` tokens from the connected account.
+ * Reduces total supply. Emits a `burn` event on-chain.
+ */
+const tokenBurn = async (amount: number): Promise<void> => {
+  if (!activeAccount) throw new Error("Wallet not connected");
+  if (amount <= 0) throw new Error("Burn amount must be positive");
+
+  if (isConfigured()) {
+    try {
+      await executeSorobanCall("burn", [activeAccount, amount]);
+      return;
+    } catch (err) {
+      console.error("Soroban burn failed:", err);
+      throw err;
+    }
+  }
+
+  const balances = getMockStorage<Record<string, number>>("sep41_balances", {});
+  const bal = balances[activeAccount] ?? 0;
+  if (bal < amount) throw new Error("Insufficient balance");
+
+  balances[activeAccount] = bal - amount;
+  saveMockStorage("sep41_balances", balances);
+
+  const meta = getMockStorage<MockTokenMetadata | null>("sep41_meta", null);
+  if (meta) {
+    meta.totalSupply -= amount;
+    saveMockStorage("sep41_meta", meta);
+  }
+};
+
+/**
+ * SEP-41: Burn `amount` tokens from `from`, consuming the allowance of the
+ * connected account (the spender). Reduces total supply.
+ * Emits a `burn` event on-chain.
+ */
+const tokenBurnFrom = async (from: string, amount: number): Promise<void> => {
+  if (!activeAccount) throw new Error("Wallet not connected");
+  if (amount <= 0) throw new Error("Burn amount must be positive");
+
+  if (isConfigured()) {
+    try {
+      await executeSorobanCall("burn_from", [activeAccount, from, amount]);
+      return;
+    } catch (err) {
+      console.error("Soroban burn_from failed:", err);
+      throw err;
+    }
+  }
+
+  const key = `${from.trim()}__${activeAccount.trim()}`;
+  const allowances = getMockStorage<Record<string, MockAllowance>>("sep41_allowances", {});
+  const entry = allowances[key];
+  if (!entry || entry.amount < amount) throw new Error("Insufficient allowance");
+
+  const balances = getMockStorage<Record<string, number>>("sep41_balances", {});
+  const fromBal = balances[from.trim()] ?? 0;
+  if (fromBal < amount) throw new Error("Insufficient balance");
+
+  entry.amount -= amount;
+  if (entry.amount === 0) {
+    delete allowances[key];
+  }
+  saveMockStorage("sep41_allowances", allowances);
+
+  balances[from.trim()] = fromBal - amount;
+  saveMockStorage("sep41_balances", balances);
+
+  const meta = getMockStorage<MockTokenMetadata | null>("sep41_meta", null);
+  if (meta) {
+    meta.totalSupply -= amount;
+    saveMockStorage("sep41_meta", meta);
+  }
+};
+
+/**
+ * Mint `amount` tokens to `to`. Only the token admin may call this.
+ * Increases total supply. Emits a `mint` event on-chain.
+ */
+const tokenMint = async (to: string, amount: number): Promise<void> => {
+  if (amount <= 0) throw new Error("Mint amount must be positive");
+
+  if (isConfigured()) {
+    try {
+      await executeSorobanCall("mint", [to, amount]);
+      return;
+    } catch (err) {
+      console.error("Soroban mint failed:", err);
+      throw err;
+    }
+  }
+
+  const balances = getMockStorage<Record<string, number>>("sep41_balances", {});
+  balances[to.trim()] = (balances[to.trim()] ?? 0) + amount;
+  saveMockStorage("sep41_balances", balances);
+
+  const meta = getMockStorage<MockTokenMetadata | null>("sep41_meta", null);
+  if (meta) {
+    meta.totalSupply += amount;
+    saveMockStorage("sep41_meta", meta);
+  }
+};
+
 export const stellarService = {
   initialize,
   clear,
@@ -1120,6 +1532,22 @@ export const stellarService = {
   isConfigured,
   setMockStellarSdk,
   setMockFreighter,
+  // SEP-41 / CAP-46 Token Interface
+  tokenInitialize,
+  tokenAdmin,
+  setTokenAdmin,
+  tokenDecimals,
+  tokenName,
+  tokenSymbol,
+  tokenTotalSupply,
+  tokenBalance,
+  tokenAllowance,
+  tokenApprove,
+  tokenTransfer,
+  tokenTransferFrom,
+  tokenBurn,
+  tokenBurnFrom,
+  tokenMint,
 };
 
 declare global {
